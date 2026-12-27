@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -39,8 +42,19 @@ jobs:
         working-directory: android-app
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload MulaiNgeClip APK
+      - name: Prepare MulaiNgeClip.apk
+        run: cp android-app/app/build/outputs/apk/debug/app-debug.apk MulaiNgeClip.apk
+
+      - name: Upload MulaiNgeClip APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MulaiNgeClip-Android-APK
-          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          path: MulaiNgeClip.apk
+
+      - name: Publish to GitHub Release (Public 1-Click Download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" MulaiNgeClip.apk --title "MulaiNgeClip Android (Latest)" --notes "APK Standalone MulaiNgeClip (tanpa Termux & tanpa server). Langsung install di HP Android."
