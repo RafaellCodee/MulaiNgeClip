@@ -202,6 +202,7 @@ class LocalClipServer(
                 }
 
                 val resolvedFile = actualFile ?: throw RuntimeException("File hasil unduhan tidak ditemukan di cache.")
+                saveVideoToPublicFolder(resolvedFile, "Download", "${title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(48).ifBlank { vidId }}.mp4")
                 val (_, _, durSec) = renderEngine.probeVideo(resolvedFile)
                 val finalDur = if (durSec > 0) durSec else info.duration
 
@@ -249,6 +250,7 @@ class LocalClipServer(
         }
 
         return if (isVideo) {
+            saveVideoToPublicFolder(dest, "Upload", safeName)
             val (w, h, dur) = renderEngine.probeVideo(dest)
             jsonRes(Response.Status.OK, JSONObject().apply {
                 put("localVideoFile", savedName)
@@ -302,9 +304,10 @@ class LocalClipServer(
                     job.progress = pct
                     job.stage = stage
                 }
+                val savedPublic = saveVideoToPublicFolder(outFile, "Export", outName)
                 job.outputName = outName
                 job.progress = 100
-                job.stage = "Selesai!"
+                job.stage = if (savedPublic != null) "Selesai! Tersimpan di $savedPublic" else "Selesai!"
                 job.status = "done"
             } catch (e: Exception) {
                 if (job.status != "cancelled") {
@@ -346,24 +349,41 @@ class LocalClipServer(
         }
     }
 
+    private fun saveVideoToPublicFolder(src: File, subFolder: String, displayName: String = src.name): String? {
+        if (!src.exists()) return null
+        return try {
+            val relPath = "${Environment.DIRECTORY_MOVIES}/MulaiNgeClip/$subFolder"
+            val ext = displayName.substringAfterLast('.', "mp4").lowercase()
+            val mime = when (ext) {
+                "webm" -> "video/webm"
+                "mkv" -> "video/x-matroska"
+                "mov" -> "video/quicktime"
+                else -> "video/mp4"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, mime)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, relPath)
+                }
+            }
+            val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                src.inputStream().use { inp -> inp.copyTo(out) }
+            }
+            "$relPath/$displayName"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun handleSaveGallery(name: String): Response {
         val src = File(outputDir, File(name).name)
         if (!src.exists()) return jsonRes(Response.Status.NOT_FOUND, JSONObject().put("error", "File tidak ditemukan."))
-
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, src.name)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/MulaiNgeClip")
-            }
-        }
-        val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        val savedPath = saveVideoToPublicFolder(src, "Export", src.name)
             ?: return jsonRes(Response.Status.INTERNAL_ERROR, JSONObject().put("error", "Gagal menyimpan ke Galeri."))
-
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-            src.inputStream().use { inp -> inp.copyTo(out) }
-        }
-        return jsonRes(Response.Status.OK, JSONObject().put("saved", true).put("savedPath", "Movies/MulaiNgeClip/${src.name}"))
+        return jsonRes(Response.Status.OK, JSONObject().put("saved", true).put("savedPath", savedPath))
     }
 
     private fun handleListDir(dir: File): Response =
