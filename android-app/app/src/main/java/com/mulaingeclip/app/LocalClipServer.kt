@@ -21,6 +21,9 @@ import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class LocalClipServer(
     private val context: Context,
@@ -144,12 +147,31 @@ class LocalClipServer(
         val pipeOut = PipedOutputStream(pipeIn)
 
         executor.execute {
+            val emitLock = Any()
+            val lastPct = AtomicInteger(8)
+            val lastStage = AtomicReference("Mengambil info video...")
+            val finished = AtomicBoolean(false)
+
             fun emit(obj: JSONObject) {
-                try {
-                    pipeOut.write((obj.toString() + "\n").toByteArray(Charsets.UTF_8))
-                    pipeOut.flush()
-                } catch (_: Exception) {}
+                synchronized(emitLock) {
+                    try {
+                        pipeOut.write((obj.toString() + "\n").toByteArray(Charsets.UTF_8))
+                        pipeOut.flush()
+                    } catch (_: Exception) {}
+                }
             }
+
+            // Heartbeat keeps HTTP stream alive while yt-dlp fetches info or downloads
+            val heartbeat = Thread {
+                try {
+                    while (!finished.get()) {
+                        Thread.sleep(2000)
+                        if (!finished.get()) {
+                            emit(JSONObject().put("type", "progress").put("progress", lastPct.get()).put("stage", lastStage.get()))
+                        }
+                    }
+                } catch (_: InterruptedException) {}
+            }.apply { isDaemon = true; start() }
 
             try {
                 emit(JSONObject().put("type", "progress").put("progress", 8).put("stage", "Mengambil info video..."))
@@ -168,10 +190,15 @@ class LocalClipServer(
                     ?.maxByOrNull { it.lastModified() }
 
                 if (actualFile == null) {
+                    lastPct.set(18)
+                    lastStage.set("Mengunduh video ke HP...")
                     emit(JSONObject().put("type", "progress").put("progress", 18).put("stage", "Mengunduh video ke HP..."))
                     val dlProgress: (Float, Long, String) -> Unit = { pct, _, _ ->
                         val mapped = (18 + (pct.coerceIn(0f, 100f) * 0.8f)).toInt().coerceIn(18, 98)
-                        emit(JSONObject().put("type", "progress").put("progress", mapped).put("stage", "Mengunduh ${pct.toInt()}%..."))
+                        val stageMsg = "Mengunduh ${pct.toInt()}%..."
+                        lastPct.set(mapped)
+                        lastStage.set(stageMsg)
+                        emit(JSONObject().put("type", "progress").put("progress", mapped).put("stage", stageMsg))
                     }
                     val outTpl = File(cacheDir, "${vidId}_720p.%(ext)s").absolutePath
                     try {
@@ -223,6 +250,8 @@ class LocalClipServer(
             } catch (e: Exception) {
                 emit(JSONObject().put("type", "error").put("error", e.message ?: "Gagal mengunduh video."))
             } finally {
+                finished.set(true)
+                heartbeat.interrupt()
                 try { pipeOut.close() } catch (_: Exception) {}
             }
         }

@@ -110,7 +110,7 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 val srv = LocalClipServer(applicationContext, 3000)
-                srv.start()
+                srv.start(120_000, false)
                 server = srv
                 runOnUiThread {
                     webView.loadUrl("http://127.0.0.1:3000/")

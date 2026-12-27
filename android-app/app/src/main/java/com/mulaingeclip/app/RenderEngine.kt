@@ -268,8 +268,13 @@ class RenderEngine(private val context: Context) {
         val pb = ProcessBuilder(args)
         pb.redirectErrorStream(true)
         val env = pb.environment()
-        val nativeDir = context.applicationInfo.nativeLibraryDir
-        env["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, env["LD_LIBRARY_PATH"]).joinToString(":")
+        val libPaths = listOf(
+            File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib").absolutePath,
+            File(context.filesDir, "youtubedl-android/packages/ffmpeg/usr/lib").absolutePath,
+            File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/lib").absolutePath,
+            context.applicationInfo.nativeLibraryDir
+        ).filter { File(it).exists() }
+        env["LD_LIBRARY_PATH"] = (libPaths + listOfNotNull(env["LD_LIBRARY_PATH"])).joinToString(":")
 
         val proc = pb.start()
         runningProcs[jobId] = proc
