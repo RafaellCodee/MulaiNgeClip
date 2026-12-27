@@ -29,16 +29,24 @@ class RenderEngine(private val context: Context) {
             ?: candidates.firstOrNull { it.exists() }
     }
 
+    data class ProbeInfo(val width: Int, val height: Int, val durationSec: Int, val hasAudio: Boolean)
+
     fun probeVideo(file: File): Triple<Int, Int, Int> {
+        val info = probeVideoInfo(file)
+        return Triple(info.width, info.height, info.durationSec)
+    }
+
+    fun probeVideoInfo(file: File): ProbeInfo {
         val mmr = MediaMetadataRetriever()
         return try {
             mmr.setDataSource(file.absolutePath)
             val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1280
             val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 720
             val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            Triple(w, h, (durMs / 1000L).toInt())
+            val hasAud = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != null
+            ProbeInfo(w, h, (durMs / 1000L).toInt(), hasAud)
         } catch (_: Exception) {
-            Triple(1280, 720, 0)
+            ProbeInfo(1280, 720, 0, true)
         } finally {
             try { mmr.release() } catch (_: Exception) {}
         }
@@ -63,7 +71,12 @@ class RenderEngine(private val context: Context) {
             ?: throw IllegalStateException("Binary FFmpeg belum siap di perangkat.")
 
         workDir.mkdirs()
-        val (srcW, srcH, srcDur) = probeVideo(inputFile)
+        onProgress(10, "Menganalisis video...")
+        val probe = probeVideoInfo(inputFile)
+        val srcW = probe.width
+        val srcH = probe.height
+        val hasAudio = probe.hasAudio
+        onProgress(15, "Menyiapkan filter...")
 
         val startSec = max(0.0, params.optDouble("startSec", 0.0))
         val rawEnd = params.optDouble("endSec", startSec + 30.0)
@@ -90,6 +103,7 @@ class RenderEngine(private val context: Context) {
 
         val args = mutableListOf(
             ffmpegBin.absolutePath,
+            "-nostdin",
             "-y",
             "-ss", String.format(Locale.US, "%.2f", startSec),
             "-t", String.format(Locale.US, "%.2f", durationSec),
@@ -238,13 +252,16 @@ class RenderEngine(private val context: Context) {
 
         // Audio filter chain
         var mapAudio = "0:a?"
-        if (bgmIdx >= 0) {
+        if (bgmIdx >= 0 && hasAudio) {
             val voiceFilter = if (enableAudioNorm) "loudnorm=I=-16:TP=-1.5:LRA=11" else "anull"
             filters.add("[0:a]$voiceFilter[va]")
             filters.add("[$bgmIdx:a]volume=${String.format(Locale.US, "%.2f", bgmVolume)}[ba]")
             filters.add("[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]")
             mapAudio = "[aout]"
-        } else if (enableAudioNorm) {
+        } else if (bgmIdx >= 0) {
+            filters.add("[$bgmIdx:a]volume=${String.format(Locale.US, "%.2f", bgmVolume)}[aout]")
+            mapAudio = "[aout]"
+        } else if (enableAudioNorm && hasAudio) {
             filters.add("[0:a]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
             mapAudio = "[aout]"
         }
@@ -278,6 +295,7 @@ class RenderEngine(private val context: Context) {
         env["LD_LIBRARY_PATH"] = (libPaths + listOfNotNull(env["LD_LIBRARY_PATH"])).joinToString(":")
 
         val proc = pb.start()
+        try { proc.outputStream.close() } catch (_: Exception) {}
         runningProcs[jobId] = proc
 
         val timeRegex = Regex("""time=(\d+):(\d+):(\d+(?:\.\d+)?)""")

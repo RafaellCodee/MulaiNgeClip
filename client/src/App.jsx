@@ -223,7 +223,10 @@ export default function App() {
     refreshBgm();
     refreshMediaLibrary();
     return () => {
-      if (sseRef.current) sseRef.current.close();
+      if (sseRef.current) {
+        if (typeof sseRef.current === 'function') sseRef.current();
+        else sseRef.current.close?.();
+      }
     };
   }, [refreshOutputs, refreshStorage, refreshBgm, refreshMediaLibrary]);
 
@@ -740,30 +743,45 @@ export default function App() {
       if (!res.ok) throw new Error(data.error || 'Gagal memulai export.');
 
       setExportJob(data.job);
-      if (sseRef.current) sseRef.current.close();
-      const es = new EventSource(`/api/jobs/${encodeURIComponent(data.jobId)}/events`);
-      sseRef.current = es;
+      if (sseRef.current) {
+        if (typeof sseRef.current === 'function') sseRef.current();
+        else sseRef.current.close?.();
+        sseRef.current = null;
+      }
 
-      es.onmessage = (ev) => {
+      let stopped = false;
+      let timerId = null;
+      const stopPolling = () => {
+        stopped = true;
+        if (timerId) clearTimeout(timerId);
+      };
+      sseRef.current = stopPolling;
+
+      const pollJob = async () => {
+        if (stopped) return;
         try {
-          const job = JSON.parse(ev.data);
-          setExportJob(job);
-          if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
-            es.close();
-            setExporting(false);
-            if (job.status === 'done') {
-              refreshOutputs();
+          const jr = await fetch(`/api/jobs/${encodeURIComponent(data.jobId)}`, { cache: 'no-store' });
+          if (jr.ok) {
+            const job = await jr.json();
+            if (!stopped) setExportJob(job);
+            if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
+              stopPolling();
+              setExporting(false);
+              if (job.status === 'done') {
+                refreshOutputs();
+              }
+              return;
             }
           }
         } catch {
-          // Ignore malformed SSE
+          // Retry on transient local error
+        }
+        if (!stopped) {
+          timerId = setTimeout(pollJob, 450);
         }
       };
 
-      es.onerror = () => {
-        es.close();
-        setExporting(false);
-      };
+      timerId = setTimeout(pollJob, 250);
     } catch (err) {
       setExportJob({ status: 'error', progress: 0, stage: 'Gagal', error: err.message });
       setExporting(false);

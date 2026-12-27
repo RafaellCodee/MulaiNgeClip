@@ -96,6 +96,11 @@ class LocalClipServer(
                     val id = uri.removePrefix("/api/jobs/").removeSuffix("/events")
                     handleJobEvents(id)
                 }
+                method == Method.GET && uri.matches(Regex("^/api/jobs/[^/]+$")) -> {
+                    val id = uri.removePrefix("/api/jobs/")
+                    val job = jobs[id] ?: return jsonRes(Response.Status.NOT_FOUND, JSONObject().put("error", "Job tidak ditemukan."))
+                    jsonRes(Response.Status.OK, job.toJson())
+                }
                 method == Method.POST && uri.matches(Regex("^/api/jobs/[^/]+/cancel$")) -> {
                     val id = uri.removePrefix("/api/jobs/").removeSuffix("/cancel")
                     val ok = renderEngine.cancel(id)
@@ -415,6 +420,8 @@ class LocalClipServer(
                     job.progress = pct
                     job.stage = stage
                 }
+                job.progress = 99
+                job.stage = "Menyimpan ke MulaiNgeClip/Export..."
                 val savedPublic = saveVideoToPublicFolder(outFile, "Export", outName)
                 job.outputName = outName
                 job.progress = 100
