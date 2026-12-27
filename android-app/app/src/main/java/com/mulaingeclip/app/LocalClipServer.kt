@@ -1,0 +1,425 @@
+package com.mulaingeclip.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import fi.iki.elonen.NanoHTTPD
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+class LocalClipServer(
+    private val context: Context,
+    port: Int = 3000
+) : NanoHTTPD("127.0.0.1", port) {
+
+    private val cacheDir = File(context.cacheDir, "media_cache").apply { mkdirs() }
+    private val uploadDir = File(context.filesDir, "uploads").apply { mkdirs() }
+    private val outputDir = File(context.filesDir, "outputs").apply { mkdirs() }
+    private val bgmDir = File(context.filesDir, "bgm").apply { mkdirs() }
+    private val tempDir = File(context.cacheDir, "temp").apply { mkdirs() }
+
+    private val renderEngine = RenderEngine(context)
+    private val executor = Executors.newCachedThreadPool()
+
+    data class JobState(
+        val id: String,
+        @Volatile var status: String = "queued",
+        @Volatile var stage: String = "Menyiapkan...",
+        @Volatile var progress: Int = 0,
+        @Volatile var error: String? = null,
+        @Volatile var outputName: String? = null
+    ) {
+        fun toJson(): JSONObject {
+            val obj = JSONObject()
+            obj.put("id", id)
+            obj.put("status", status)
+            obj.put("stage", stage)
+            obj.put("progress", progress)
+            if (error != null) obj.put("error", error)
+            if (outputName != null) {
+                val f = JSONObject()
+                f.put("name", outputName)
+                f.put("url", "/outputs/${URLEncoder.encode(outputName, "UTF-8").replace("+", "%20")}")
+                obj.put("outputFile", f)
+            }
+            return obj
+        }
+    }
+
+    private val jobs = ConcurrentHashMap<String, JobState>()
+
+    override fun serve(session: IHTTPSession): Response {
+        val uri = session.uri ?: "/"
+        val method = session.method
+
+        return try {
+            when {
+                method == Method.GET && uri == "/api/health" -> handleHealth()
+                method == Method.GET && uri == "/api/storage" -> handleStorage()
+                method == Method.POST && uri == "/api/cache/clear" -> handleClearCache()
+                method == Method.POST && uri == "/api/media/import-youtube" -> handleImportYoutube(session)
+                method == Method.POST && uri == "/api/upload-video" -> handleUploadFile(session, uploadDir, true)
+                method == Method.GET && uri == "/api/bgm" -> handleListDir(bgmDir)
+                method == Method.POST && uri == "/api/bgm/upload" -> handleUploadFile(session, bgmDir, false)
+                method == Method.DELETE && uri.startsWith("/api/bgm/") -> handleDeleteFile(bgmDir, uri.removePrefix("/api/bgm/"))
+                method == Method.POST && uri == "/api/render" -> handleRender(session)
+                method == Method.GET && uri.matches(Regex("^/api/jobs/[^/]+/events$")) -> {
+                    val id = uri.removePrefix("/api/jobs/").removeSuffix("/events")
+                    handleJobEvents(id)
+                }
+                method == Method.POST && uri.matches(Regex("^/api/jobs/[^/]+/cancel$")) -> {
+                    val id = uri.removePrefix("/api/jobs/").removeSuffix("/cancel")
+                    val ok = renderEngine.cancel(id)
+                    jobs[id]?.apply { status = "cancelled"; stage = "Dibatalkan" }
+                    jsonRes(Response.Status.OK, JSONObject().put("cancelled", ok))
+                }
+                method == Method.GET && uri == "/api/outputs" -> handleListDir(outputDir)
+                method == Method.POST && uri.matches(Regex("^/api/outputs/.+/save-gallery$")) -> {
+                    val name = decodeSegment(uri.removePrefix("/api/outputs/").removeSuffix("/save-gallery"))
+                    handleSaveGallery(name)
+                }
+                method == Method.DELETE && uri.startsWith("/api/outputs/") -> handleDeleteFile(outputDir, uri.removePrefix("/api/outputs/"))
+                method == Method.GET && uri.startsWith("/outputs/") -> serveRangeVideo(session, File(outputDir, decodeSegment(uri.removePrefix("/outputs/"))))
+                method == Method.GET && uri.startsWith("/media/cache/") -> serveRangeVideo(session, File(cacheDir, decodeSegment(uri.removePrefix("/media/cache/"))))
+                method == Method.GET && uri.startsWith("/media/uploads/") -> serveRangeVideo(session, File(uploadDir, decodeSegment(uri.removePrefix("/media/uploads/"))))
+                method == Method.GET && uri.startsWith("/fonts/") -> serveAsset("fonts/${decodeSegment(uri.removePrefix("/fonts/"))}")
+                method == Method.GET -> serveWebAsset(uri)
+                else -> jsonRes(Response.Status.NOT_FOUND, JSONObject().put("error", "Endpoint tidak ditemukan."))
+            }
+        } catch (e: Exception) {
+            jsonRes(Response.Status.INTERNAL_ERROR, JSONObject().put("error", e.message ?: "Internal error"))
+        }
+    }
+
+    private fun handleHealth(): Response {
+        val ffmpegOk = renderEngine.findFfmpegBinary() != null
+        val obj = JSONObject().apply {
+            put("ok", true)
+            put("isTermux", true) // Enables Save-to-Gallery button in React UI
+            put("isAndroidApp", true)
+            put("tools", JSONObject().apply {
+                put("ffmpeg", JSONObject().put("ok", ffmpegOk))
+                put("ytdlp", JSONObject().put("ok", true))
+            })
+        }
+        return jsonRes(Response.Status.OK, obj)
+    }
+
+    private fun handleStorage(): Response {
+        val cacheBytes = cacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+        val obj = JSONObject().apply {
+            put("cache", JSONObject().put("bytes", cacheBytes).put("files", cacheDir.listFiles()?.size ?: 0))
+        }
+        return jsonRes(Response.Status.OK, obj)
+    }
+
+    private fun handleClearCache(): Response {
+        cacheDir.listFiles()?.forEach { it.delete() }
+        return jsonRes(Response.Status.OK, JSONObject().put("cleared", true))
+    }
+
+    private fun handleImportYoutube(session: IHTTPSession): Response {
+        val body = readJsonBody(session)
+        val url = body.optString("url", "").trim()
+        if (url.isBlank()) {
+            return jsonRes(Response.Status.BAD_REQUEST, JSONObject().put("error", "URL YouTube wajib diisi."))
+        }
+
+        val pipeIn = PipedInputStream(64 * 1024)
+        val pipeOut = PipedOutputStream(pipeIn)
+
+        executor.execute {
+            fun emit(obj: JSONObject) {
+                try {
+                    pipeOut.write((obj.toString() + "\n").toByteArray(Charsets.UTF_8))
+                    pipeOut.flush()
+                } catch (_: Exception) {}
+            }
+
+            try {
+                emit(JSONObject().put("type", "progress").put("progress", 8).put("stage", "Mengambil info video..."))
+                val info = YoutubeDL.getInstance().getInfo(url)
+                val vidId = (info.id ?: UUID.randomUUID().toString().take(8)).replace(Regex("[^a-zA-Z0-9_-]"), "")
+                val title = info.title ?: "Video YouTube"
+                val thumb = info.thumbnail ?: ""
+                val outFile = File(cacheDir, "${vidId}_720p.mp4")
+
+                if (!outFile.exists() || outFile.length() < 50_000) {
+                    emit(JSONObject().put("type", "progress").put("progress", 18).put("stage", "Mengunduh video ke HP..."))
+                    val req = YoutubeDLRequest(url).apply {
+                        addOption("-f", "best[height<=720][ext=mp4]/best[height<=720]/best")
+                        addOption("--no-playlist")
+                        addOption("-o", outFile.absolutePath)
+                    }
+                    YoutubeDL.getInstance().execute(req) { pct, _, _ ->
+                        val mapped = (18 + (pct.coerceIn(0f, 100f) * 0.8f)).toInt().coerceIn(18, 98)
+                        emit(JSONObject().put("type", "progress").put("progress", mapped).put("stage", "Mengunduh ${pct.toInt()}%..."))
+                    }
+                }
+
+                val (_, _, durSec) = renderEngine.probeVideo(outFile)
+                val finalDur = if (durSec > 0) durSec else info.duration
+
+                val media = JSONObject().apply {
+                    put("id", "yt_$vidId")
+                    put("videoId", vidId)
+                    put("url", url)
+                    put("title", title)
+                    put("duration", finalDur)
+                    put("thumbnail", thumb)
+                    put("localCacheFile", outFile.name)
+                    put("previewUrl", "/media/cache/${URLEncoder.encode(outFile.name, "UTF-8").replace("+", "%20")}")
+                    put("suggestedClips", JSONArray())
+                    put("heatmap", JSONArray())
+                }
+                emit(JSONObject().put("type", "done").put("progress", 100).put("media", media))
+            } catch (e: Exception) {
+                emit(JSONObject().put("type", "error").put("error", e.message ?: "Gagal mengunduh video."))
+            } finally {
+                try { pipeOut.close() } catch (_: Exception) {}
+            }
+        }
+
+        return newChunkedResponse(Response.Status.OK, "application/x-ndjson; charset=utf-8", pipeIn)
+    }
+
+    private fun handleUploadFile(session: IHTTPSession, targetDir: File, isVideo: Boolean): Response {
+        val rawName = decodeSegment(session.headers["x-file-name"] ?: if (isVideo) "video.mp4" else "music.mp3")
+        val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val savedName = if (isVideo) "${UUID.randomUUID().toString().take(8)}_$safeName" else safeName
+        val dest = File(targetDir, savedName)
+
+        val contentLen = session.headers["content-length"]?.toLongOrNull() ?: -1L
+        val inp = session.inputStream
+        FileOutputStream(dest).use { out ->
+            val buf = ByteArray(16 * 1024)
+            var remaining = contentLen
+            while (remaining != 0L) {
+                val toRead = if (remaining > 0) minOf(buf.size.toLong(), remaining).toInt() else buf.size
+                val n = inp.read(buf, 0, toRead)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                if (remaining > 0) remaining -= n
+            }
+        }
+
+        return if (isVideo) {
+            val (w, h, dur) = renderEngine.probeVideo(dest)
+            jsonRes(Response.Status.OK, JSONObject().apply {
+                put("localVideoFile", savedName)
+                put("title", safeName.substringBeforeLast('.'))
+                put("duration", dur)
+                put("width", w)
+                put("height", h)
+                put("sizeBytes", dest.length())
+            })
+        } else {
+            val res = JSONObject().put("uploaded", savedName).put("items", listDirJson(bgmDir))
+            jsonRes(Response.Status.OK, res)
+        }
+    }
+
+    private fun handleRender(session: IHTTPSession): Response {
+        val body = readJsonBody(session)
+        val localName = body.optString("localVideoFile", "")
+        val videoId = body.optString("videoId", "")
+
+        val inputFile: File? = when {
+            localName.isNotBlank() -> File(uploadDir, File(localName).name).takeIf { it.exists() }
+            videoId.isNotBlank() -> cacheDir.listFiles()?.firstOrNull { it.name.startsWith(videoId) && it.name.endsWith(".mp4") }
+            else -> null
+        }
+
+        if (inputFile == null || !inputFile.exists()) {
+            return jsonRes(Response.Status.BAD_REQUEST, JSONObject().put("error", "File video sumber tidak ditemukan."))
+        }
+
+        val jobId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val job = JobState(id = jobId, status = "running", stage = "Menyiapkan render...", progress = 5)
+        jobs[jobId] = job
+
+        executor.execute {
+            val workDir = File(tempDir, jobId)
+            try {
+                val safeTitle = body.optString("clipTitle", "clip").replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32)
+                val outName = "${safeTitle}_${System.currentTimeMillis() / 1000}.mp4"
+                val outFile = File(outputDir, outName)
+                val bgmName = body.optString("bgmFile", "")
+                val bgmFile = if (bgmName.isNotBlank()) File(bgmDir, File(bgmName).name) else null
+
+                renderEngine.renderClip(jobId, inputFile, outFile, workDir, bgmFile, body) { pct, stage ->
+                    job.progress = pct
+                    job.stage = stage
+                }
+                job.outputName = outName
+                job.progress = 100
+                job.stage = "Selesai!"
+                job.status = "done"
+            } catch (e: Exception) {
+                if (job.status != "cancelled") {
+                    job.status = "error"
+                    job.stage = "Gagal"
+                    job.error = e.message ?: "Render gagal."
+                }
+            } finally {
+                workDir.deleteRecursively()
+            }
+        }
+
+        return jsonRes(Response.Status.ACCEPTED, JSONObject().put("jobId", jobId).put("job", job.toJson()))
+    }
+
+    private fun handleJobEvents(jobId: String): Response {
+        val job = jobs[jobId] ?: return jsonRes(Response.Status.NOT_FOUND, JSONObject().put("error", "Job tidak ditemukan."))
+        val pipeIn = PipedInputStream(32 * 1024)
+        val pipeOut = PipedOutputStream(pipeIn)
+
+        executor.execute {
+            try {
+                while (true) {
+                    val payload = "data: ${job.toJson()}\n\n"
+                    pipeOut.write(payload.toByteArray(Charsets.UTF_8))
+                    pipeOut.flush()
+                    if (job.status == "done" || job.status == "error" || job.status == "cancelled") break
+                    Thread.sleep(350)
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { pipeOut.close() } catch (_: Exception) {}
+            }
+        }
+
+        return newChunkedResponse(Response.Status.OK, "text/event-stream", pipeIn).apply {
+            addHeader("Cache-Control", "no-cache")
+            addHeader("Connection", "keep-alive")
+        }
+    }
+
+    private fun handleSaveGallery(name: String): Response {
+        val src = File(outputDir, File(name).name)
+        if (!src.exists()) return jsonRes(Response.Status.NOT_FOUND, JSONObject().put("error", "File tidak ditemukan."))
+
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, src.name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/MulaiNgeClip")
+            }
+        }
+        val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return jsonRes(Response.Status.INTERNAL_ERROR, JSONObject().put("error", "Gagal menyimpan ke Galeri."))
+
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            src.inputStream().use { inp -> inp.copyTo(out) }
+        }
+        return jsonRes(Response.Status.OK, JSONObject().put("saved", true).put("savedPath", "Movies/MulaiNgeClip/${src.name}"))
+    }
+
+    private fun handleListDir(dir: File): Response =
+        jsonRes(Response.Status.OK, JSONObject().put("items", listDirJson(dir)))
+
+    private fun listDirJson(dir: File): JSONArray {
+        val arr = JSONArray()
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach { f ->
+            if (f.isFile) {
+                arr.put(JSONObject().put("name", f.name).put("sizeBytes", f.length()))
+            }
+        }
+        return arr
+    }
+
+    private fun handleDeleteFile(dir: File, rawName: String): Response {
+        val f = File(dir, File(decodeSegment(rawName)).name)
+        val ok = f.exists() && f.delete()
+        return jsonRes(if (ok) Response.Status.OK else Response.Status.NOT_FOUND, JSONObject().put("deleted", ok).put("items", listDirJson(dir)))
+    }
+
+    private fun serveRangeVideo(session: IHTTPSession, file: File): Response {
+        if (!file.exists()) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
+        val fileLen = file.length()
+        val range = session.headers["range"]
+        if (range != null && range.startsWith("bytes=")) {
+            val parts = range.removePrefix("bytes=").split("-")
+            val start = parts[0].toLongOrNull() ?: 0L
+            val end = parts.getOrNull(1)?.toLongOrNull()?.coerceAtMost(fileLen - 1) ?: (fileLen - 1)
+            val len = (end - start + 1).coerceAtLeast(1L)
+            val fis = FileInputStream(file)
+            fis.skip(start)
+            return newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, "video/mp4", fis, len).apply {
+                addHeader("Accept-Ranges", "bytes")
+                addHeader("Content-Range", "bytes $start-$end/$fileLen")
+            }
+        }
+        return newFixedLengthResponse(Response.Status.OK, "video/mp4", FileInputStream(file), fileLen).apply {
+            addHeader("Accept-Ranges", "bytes")
+        }
+    }
+
+    private fun serveWebAsset(uri: String): Response {
+        val clean = uri.removePrefix("/").ifBlank { "index.html" }
+        val direct = tryOpenAsset("web/$clean")
+        if (direct != null) return direct
+        // SPA fallback for /project/:id
+        return tryOpenAsset("web/index.html")
+            ?: newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Web assets missing. Run npm run sync:android")
+    }
+
+    private fun serveAsset(path: String): Response =
+        tryOpenAsset(path) ?: newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
+
+    private fun tryOpenAsset(assetPath: String): Response? {
+        return try {
+            val stream = context.assets.open(assetPath)
+            val mime = when (assetPath.substringAfterLast('.', "").lowercase()) {
+                "html" -> "text/html; charset=utf-8"
+                "css" -> "text/css; charset=utf-8"
+                "js" -> "application/javascript; charset=utf-8"
+                "json" -> "application/json; charset=utf-8"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "svg" -> "image/svg+xml"
+                "webm" -> "video/webm"
+                "mp4" -> "video/mp4"
+                "ttf" -> "font/ttf"
+                else -> "application/octet-stream"
+            }
+            newChunkedResponse(Response.Status.OK, mime, stream)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readJsonBody(session: IHTTPSession): JSONObject {
+        val len = session.headers["content-length"]?.toIntOrNull() ?: 0
+        if (len <= 0) return JSONObject()
+        val buf = ByteArray(len)
+        var read = 0
+        while (read < len) {
+            val n = session.inputStream.read(buf, read, len - read)
+            if (n <= 0) break
+            read += n
+        }
+        val raw = String(buf, 0, read, Charsets.UTF_8)
+        return if (raw.isBlank()) JSONObject() else JSONObject(raw)
+    }
+
+    private fun decodeSegment(s: String): String =
+        try { URLDecoder.decode(s, "UTF-8") } catch (_: Exception) { s }
+
+    private fun jsonRes(status: Response.Status, obj: JSONObject): Response =
+        newFixedLengthResponse(status, "application/json; charset=utf-8", obj.toString())
+}

@@ -1,0 +1,32 @@
+{
+  "name": "mulai-ngeclip",
+  "version": "1.0.0",
+  "description": "MulaiNgeClip — Local AutoClip Video Studio (React + Node.js + FFmpeg + yt-dlp + Auto Subs + Face Tracking) for Laptop & Termux Android",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev:server": "node --watch server.js",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "install:client": "npm --prefix client install",
+    "sync:android": "node scripts/sync-android.js",
+    "build:android-assets": "npm --prefix client run build && node scripts/sync-android.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mulaingeclip",
+    "autoclip",
+    "react",
+    "ffmpeg",
+    "yt-dlp",
+    "termux",
+    "shorts",
+    "reels",
+    "tiktok",
+    "subtitles"
+  ],
+  "license": "MIT"
+}
