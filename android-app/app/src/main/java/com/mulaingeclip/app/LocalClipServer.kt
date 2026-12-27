@@ -162,14 +162,17 @@ class LocalClipServer(
                 val vidId = (info.id ?: UUID.randomUUID().toString().take(8)).replace(Regex("[^a-zA-Z0-9_-]"), "")
                 val title = info.title ?: "Video YouTube"
                 val thumb = info.thumbnail ?: ""
-                val outFile = File(cacheDir, "${vidId}_720p.mp4")
+                var actualFile: File? = cacheDir.listFiles()
+                    ?.filter { it.isFile && it.name.startsWith("${vidId}_720p") && !it.name.endsWith(".part") && it.length() > 50_000 }
+                    ?.maxByOrNull { it.lastModified() }
 
-                if (!outFile.exists() || outFile.length() < 50_000) {
+                if (actualFile == null) {
                     emit(JSONObject().put("type", "progress").put("progress", 18).put("stage", "Mengunduh video ke HP..."))
                     val dlProgress: (Float, Long, String) -> Unit = { pct, _, _ ->
                         val mapped = (18 + (pct.coerceIn(0f, 100f) * 0.8f)).toInt().coerceIn(18, 98)
                         emit(JSONObject().put("type", "progress").put("progress", mapped).put("stage", "Mengunduh ${pct.toInt()}%..."))
                     }
+                    val outTpl = File(cacheDir, "${vidId}_720p.%(ext)s").absolutePath
                     try {
                         val req = YoutubeDLRequest(url).apply {
                             addOption(
@@ -180,24 +183,26 @@ class LocalClipServer(
                             addOption("--no-playlist")
                             addOption("--no-warnings")
                             addOption("--extractor-args", "youtube:player_client=android_vr,default")
-                            addOption("-o", outFile.absolutePath)
+                            addOption("-o", outTpl)
                         }
                         YoutubeDL.getInstance().execute(req, null, dlProgress)
                     } catch (_: Exception) {
-                        // Fallback: let yt-dlp pick any available format without strict selector
-                        if (outFile.exists()) outFile.delete()
                         val fallbackReq = YoutubeDLRequest(url).apply {
                             addOption("--merge-output-format", "mp4")
                             addOption("--no-playlist")
                             addOption("--no-warnings")
                             addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
-                            addOption("-o", outFile.absolutePath)
+                            addOption("-o", outTpl)
                         }
                         YoutubeDL.getInstance().execute(fallbackReq, null, dlProgress)
                     }
+                    actualFile = cacheDir.listFiles()
+                        ?.filter { it.isFile && it.name.startsWith("${vidId}_720p") && !it.name.endsWith(".part") && it.length() > 10_000 }
+                        ?.maxByOrNull { it.lastModified() }
                 }
 
-                val (_, _, durSec) = renderEngine.probeVideo(outFile)
+                val resolvedFile = actualFile ?: throw RuntimeException("File hasil unduhan tidak ditemukan di cache.")
+                val (_, _, durSec) = renderEngine.probeVideo(resolvedFile)
                 val finalDur = if (durSec > 0) durSec else info.duration
 
                 val media = JSONObject().apply {
@@ -207,8 +212,8 @@ class LocalClipServer(
                     put("title", title)
                     put("duration", finalDur)
                     put("thumbnail", thumb)
-                    put("localCacheFile", outFile.name)
-                    put("previewUrl", "/media/cache/${URLEncoder.encode(outFile.name, "UTF-8").replace("+", "%20")}")
+                    put("localCacheFile", resolvedFile.name)
+                    put("previewUrl", "/media/cache/${URLEncoder.encode(resolvedFile.name, "UTF-8").replace("+", "%20")}")
                     put("suggestedClips", JSONArray())
                     put("heatmap", JSONArray())
                 }
@@ -261,14 +266,20 @@ class LocalClipServer(
 
     private fun handleRender(session: IHTTPSession): Response {
         val body = readJsonBody(session)
-        val localName = body.optString("localVideoFile", "")
-        val videoId = body.optString("videoId", "")
+        val localName = body.optString("localVideoFile", "").trim()
+        val cacheName = body.optString("localCacheFile", "").trim()
+        val videoId = body.optString("videoId", "").replace(Regex("[^a-zA-Z0-9_-]"), "")
 
         val inputFile: File? = when {
             localName.isNotBlank() -> File(uploadDir, File(localName).name).takeIf { it.exists() }
-            videoId.isNotBlank() -> cacheDir.listFiles()?.firstOrNull { it.name.startsWith(videoId) && it.name.endsWith(".mp4") }
+            cacheName.isNotBlank() && File(cacheDir, File(cacheName).name).exists() -> File(cacheDir, File(cacheName).name)
+            videoId.isNotBlank() -> cacheDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith(videoId) && !it.name.endsWith(".part") && it.length() > 10_000 }
+                ?.maxByOrNull { it.lastModified() }
             else -> null
-        }
+        } ?: cacheDir.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") && it.length() > 10_000 }
+            ?.maxByOrNull { it.lastModified() }
 
         if (inputFile == null || !inputFile.exists()) {
             return jsonRes(Response.Status.BAD_REQUEST, JSONObject().put("error", "File video sumber tidak ditemukan."))

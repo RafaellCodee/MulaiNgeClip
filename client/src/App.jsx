@@ -656,6 +656,7 @@ export default function App() {
       const payload = {
         url: activeMedia.type === 'youtube' ? activeMedia.url : '',
         videoId: activeMedia.type === 'youtube' ? activeMedia.videoId : undefined,
+        localCacheFile: activeMedia.localCacheFile || null,
         localVideoFile: activeMedia.type === 'local' ? activeMedia.localVideoFile : null,
         clipTitle: projectName.trim() || activeMedia.title || 'clip',
         startSec: Math.floor(startSec),
