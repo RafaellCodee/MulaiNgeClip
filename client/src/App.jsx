@@ -189,6 +189,30 @@ export default function App() {
     }
   }, []);
 
+  const refreshMediaLibrary = useCallback(async () => {
+    try {
+      const res = await fetch('/api/media/library');
+      if (!res.ok) return;
+      const data = await res.json();
+      const libItems = Array.isArray(data.items) ? data.items : [];
+      if (libItems.length > 0) {
+        setMediaItems((prev) => {
+          const byKey = new Map();
+          for (const m of prev) {
+            byKey.set(m.localMediaFile || m.localVideoFile || m.localCacheFile || m.id, m);
+          }
+          for (const lm of libItems) {
+            const k = lm.localMediaFile || lm.name || lm.id;
+            if (!byKey.has(k)) byKey.set(k, lm);
+          }
+          return Array.from(byKey.values());
+        });
+      }
+    } catch {
+      // Ignore if running older server without /api/media/library
+    }
+  }, []);
+
   useEffect(() => {
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
@@ -197,10 +221,11 @@ export default function App() {
     refreshOutputs();
     refreshStorage();
     refreshBgm();
+    refreshMediaLibrary();
     return () => {
       if (sseRef.current) sseRef.current.close();
     };
-  }, [refreshOutputs, refreshStorage, refreshBgm]);
+  }, [refreshOutputs, refreshStorage, refreshBgm, refreshMediaLibrary]);
 
   const isReady = Boolean(health?.tools?.ffmpeg?.ok && health?.tools?.ytdlp?.ok);
   const isTermux = Boolean(health?.isTermux);
@@ -328,6 +353,7 @@ export default function App() {
     setCustomSubtitleWords(null);
     setMediaItems(Array.isArray(proj.mediaItems) ? proj.mediaItems : []);
     setActiveMediaId(proj.activeMediaId || null);
+    refreshMediaLibrary();
     setMediaError('');
     setCurrentTime(Number(proj.startSec) || 0);
     setIsPlaying(false);
@@ -424,10 +450,14 @@ export default function App() {
     setIsPlaying(false);
   };
 
-  const handleDeleteMedia = (e, item) => {
+  const handleDeleteMedia = async (e, item) => {
     e.stopPropagation();
     if (item.type === 'local' && item.previewUrl?.startsWith('blob:')) {
       URL.revokeObjectURL(item.previewUrl);
+    }
+    const libName = item.localMediaFile || item.localVideoFile || item.localCacheFile;
+    if (libName) {
+      fetch(`/api/media/library/${encodeURIComponent(libName)}`, { method: 'DELETE' }).catch(() => {});
     }
     const remaining = mediaItems.filter((m) => m.id !== item.id);
     setMediaItems(remaining);
@@ -512,9 +542,10 @@ export default function App() {
         id: `local_${data.localVideoFile || Date.now()}`,
         type: 'local',
         localVideoFile: data.localVideoFile,
+        localMediaFile: data.localMediaFile || data.localVideoFile,
         title: data.title || file.name,
         duration: Number(data.duration) || 0,
-        previewUrl,
+        previewUrl: data.previewUrl || previewUrl,
       };
       setMediaItems((prev) => [item, ...prev]);
       selectMedia(item);
@@ -656,6 +687,7 @@ export default function App() {
       const payload = {
         url: activeMedia.type === 'youtube' ? activeMedia.url : '',
         videoId: activeMedia.type === 'youtube' ? activeMedia.videoId : undefined,
+        localMediaFile: activeMedia.localMediaFile || null,
         localCacheFile: activeMedia.localCacheFile || null,
         localVideoFile: activeMedia.type === 'local' ? activeMedia.localVideoFile : null,
         clipTitle: projectName.trim() || activeMedia.title || 'clip',

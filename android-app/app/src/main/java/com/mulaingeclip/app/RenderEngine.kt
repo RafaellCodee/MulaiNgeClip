@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
 import kotlin.math.max
@@ -90,24 +91,24 @@ class RenderEngine(private val context: Context) {
         val args = mutableListOf(
             ffmpegBin.absolutePath,
             "-y",
-            "-ss", String.format("%.2f", startSec),
-            "-t", String.format("%.2f", durationSec),
+            "-ss", String.format(Locale.US, "%.2f", startSec),
+            "-t", String.format(Locale.US, "%.2f", durationSec),
             "-i", inputFile.absolutePath
         )
 
         var nextIdx = 1
         val overlayIdx = if (overlayFile != null) {
-            args.addAll(listOf("-loop", "1", "-t", String.format("%.2f", durationSec), "-i", overlayFile.absolutePath))
+            args.addAll(listOf("-loop", "1", "-t", String.format(Locale.US, "%.2f", durationSec), "-i", overlayFile.absolutePath))
             nextIdx++
         } else -1
 
         val hookIdx = if (hookFile != null) {
-            args.addAll(listOf("-loop", "1", "-t", String.format("%.2f", durationSec), "-i", hookFile.absolutePath))
+            args.addAll(listOf("-loop", "1", "-t", String.format(Locale.US, "%.2f", durationSec), "-i", hookFile.absolutePath))
             nextIdx++
         } else -1
 
         val bgmIdx = if (bgmFile != null && bgmFile.exists()) {
-            args.addAll(listOf("-stream_loop", "-1", "-t", String.format("%.2f", durationSec), "-i", bgmFile.absolutePath))
+            args.addAll(listOf("-stream_loop", "-1", "-t", String.format(Locale.US, "%.2f", durationSec), "-i", bgmFile.absolutePath))
             nextIdx++
         } else -1
 
@@ -230,7 +231,7 @@ class RenderEngine(private val context: Context) {
 
         if (hookIdx >= 0) {
             filters.add("[$hookIdx:v]scale=$outW:$outH,format=rgba[hkl]")
-            val enableExpr = if (hookDuration > 0.0) ":enable='lte(t,$hookDuration)'" else ""
+            val enableExpr = if (hookDuration > 0.0) ":enable='lte(t,${String.format(Locale.US, "%.2f", hookDuration)})'" else ""
             filters.add("${currentV}[hkl]overlay=0:0$enableExpr:shortest=1[vov2]")
             currentV = "[vov2]"
         }
@@ -240,7 +241,7 @@ class RenderEngine(private val context: Context) {
         if (bgmIdx >= 0) {
             val voiceFilter = if (enableAudioNorm) "loudnorm=I=-16:TP=-1.5:LRA=11" else "anull"
             filters.add("[0:a]$voiceFilter[va]")
-            filters.add("[$bgmIdx:a]volume=$bgmVolume[ba]")
+            filters.add("[$bgmIdx:a]volume=${String.format(Locale.US, "%.2f", bgmVolume)}[ba]")
             filters.add("[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]")
             mapAudio = "[aout]"
         } else if (enableAudioNorm) {

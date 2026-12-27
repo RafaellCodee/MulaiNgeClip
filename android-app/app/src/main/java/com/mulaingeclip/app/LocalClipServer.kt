@@ -36,6 +36,15 @@ class LocalClipServer(
     private val bgmDir = File(context.filesDir, "bgm").apply { mkdirs() }
     private val tempDir = File(context.cacheDir, "temp").apply { mkdirs() }
 
+    private fun getUnifiedMediaDir(): File {
+        val canWriteRoot = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+        if (canWriteRoot) {
+            val pub = File(Environment.getExternalStorageDirectory(), "MulaiNgeClip/Media")
+            if (pub.exists() || pub.mkdirs()) return pub
+        }
+        return uploadDir
+    }
+
     private val renderEngine = RenderEngine(context)
     private val executor = Executors.newCachedThreadPool()
 
@@ -75,8 +84,10 @@ class LocalClipServer(
                 method == Method.GET && uri == "/api/health" -> handleHealth()
                 method == Method.GET && uri == "/api/storage" -> handleStorage()
                 method == Method.POST && uri == "/api/cache/clear" -> handleClearCache()
+                method == Method.GET && uri == "/api/media/library" -> handleListMediaLibrary()
+                method == Method.DELETE && uri.startsWith("/api/media/library/") -> handleDeleteMediaLibrary(uri.removePrefix("/api/media/library/"))
                 method == Method.POST && uri == "/api/media/import-youtube" -> handleImportYoutube(session)
-                method == Method.POST && uri == "/api/upload-video" -> handleUploadFile(session, uploadDir, true)
+                method == Method.POST && uri == "/api/upload-video" -> handleUploadFile(session, getUnifiedMediaDir(), true)
                 method == Method.GET && uri == "/api/bgm" -> handleListDir(bgmDir)
                 method == Method.POST && uri == "/api/bgm/upload" -> handleUploadFile(session, bgmDir, false)
                 method == Method.DELETE && uri.startsWith("/api/bgm/") -> handleDeleteFile(bgmDir, uri.removePrefix("/api/bgm/"))
@@ -98,6 +109,7 @@ class LocalClipServer(
                 }
                 method == Method.DELETE && uri.startsWith("/api/outputs/") -> handleDeleteFile(outputDir, uri.removePrefix("/api/outputs/"))
                 method == Method.GET && uri.startsWith("/outputs/") -> serveRangeVideo(session, File(outputDir, decodeSegment(uri.removePrefix("/outputs/"))))
+                method == Method.GET && uri.startsWith("/media/library/") -> serveMediaLibraryFile(session, decodeSegment(uri.removePrefix("/media/library/")))
                 method == Method.GET && uri.startsWith("/media/cache/") -> serveRangeVideo(session, File(cacheDir, decodeSegment(uri.removePrefix("/media/cache/"))))
                 method == Method.GET && uri.startsWith("/media/uploads/") -> serveRangeVideo(session, File(uploadDir, decodeSegment(uri.removePrefix("/media/uploads/"))))
                 method == Method.GET && uri.startsWith("/fonts/") -> serveAsset("fonts/${decodeSegment(uri.removePrefix("/fonts/"))}")
@@ -230,19 +242,31 @@ class LocalClipServer(
                 }
 
                 val resolvedFile = actualFile ?: throw RuntimeException("File hasil unduhan tidak ditemukan di cache.")
-                saveVideoToPublicFolder(resolvedFile, "Download", "${title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(48).ifBlank { vidId }}.mp4")
-                val (_, _, durSec) = renderEngine.probeVideo(resolvedFile)
+                val cleanDisplay = "${title.replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().take(48).ifBlank { vidId }}.mp4"
+                val mediaDir = getUnifiedMediaDir()
+                val unifiedFile = File(mediaDir, cleanDisplay)
+                if (resolvedFile.absolutePath != unifiedFile.absolutePath) {
+                    try {
+                        resolvedFile.copyTo(unifiedFile, overwrite = true)
+                        MediaScannerConnection.scanFile(context, arrayOf(unifiedFile.absolutePath), null, null)
+                    } catch (_: Exception) {
+                        saveVideoToPublicFolder(resolvedFile, "Media", cleanDisplay)
+                    }
+                }
+                val finalFile = if (unifiedFile.exists() && unifiedFile.length() > 10_000) unifiedFile else resolvedFile
+                val (_, _, durSec) = renderEngine.probeVideo(finalFile)
                 val finalDur = if (durSec > 0) durSec else info.duration
 
                 val media = JSONObject().apply {
-                    put("id", "yt_$vidId")
+                    put("id", "lib_${finalFile.name}")
                     put("videoId", vidId)
                     put("url", url)
                     put("title", title)
                     put("duration", finalDur)
                     put("thumbnail", thumb)
-                    put("localCacheFile", resolvedFile.name)
-                    put("previewUrl", "/media/cache/${URLEncoder.encode(resolvedFile.name, "UTF-8").replace("+", "%20")}")
+                    put("localCacheFile", finalFile.name)
+                    put("localMediaFile", finalFile.name)
+                    put("previewUrl", "/media/library/${URLEncoder.encode(finalFile.name, "UTF-8").replace("+", "%20")}")
                     put("suggestedClips", JSONArray())
                     put("heatmap", JSONArray())
                 }
@@ -280,10 +304,12 @@ class LocalClipServer(
         }
 
         return if (isVideo) {
-            saveVideoToPublicFolder(dest, "Upload", safeName)
+            MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
             val (w, h, dur) = renderEngine.probeVideo(dest)
             jsonRes(Response.Status.OK, JSONObject().apply {
                 put("localVideoFile", savedName)
+                put("localMediaFile", savedName)
+                put("previewUrl", "/media/library/${URLEncoder.encode(savedName, "UTF-8").replace("+", "%20")}")
                 put("title", safeName.substringBeforeLast('.'))
                 put("duration", dur)
                 put("width", w)
@@ -296,22 +322,77 @@ class LocalClipServer(
         }
     }
 
+    private fun findLibraryFile(name: String): File? {
+        val safe = File(name).name
+        val dirs = listOf(getUnifiedMediaDir(), uploadDir, cacheDir).distinctBy { it.absolutePath }
+        return dirs.map { File(it, safe) }.firstOrNull { it.exists() && it.isFile }
+    }
+
+    private fun handleListMediaLibrary(): Response {
+        val videoExts = setOf("mp4", "mkv", "webm", "mov", "m4v")
+        val seen = LinkedHashMap<String, File>()
+        val dirs = listOf(getUnifiedMediaDir(), uploadDir, cacheDir).distinctBy { it.absolutePath }
+        for (d in dirs) {
+            d.listFiles()
+                ?.filter { it.isFile && !it.name.endsWith(".part") && it.length() > 10_000 && videoExts.contains(it.extension.lowercase()) }
+                ?.sortedByDescending { it.lastModified() }
+                ?.forEach { f -> if (!seen.containsKey(f.name)) seen[f.name] = f }
+        }
+        val arr = JSONArray()
+        seen.values.sortedByDescending { it.lastModified() }.forEach { f ->
+            val (_, _, dur) = renderEngine.probeVideo(f)
+            arr.put(JSONObject().apply {
+                put("id", "lib_${f.name}")
+                put("type", "local")
+                put("name", f.name)
+                put("localMediaFile", f.name)
+                put("localVideoFile", f.name)
+                put("title", f.name.substringBeforeLast('.'))
+                put("duration", dur)
+                put("sizeBytes", f.length())
+                put("previewUrl", "/media/library/${URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")}")
+            })
+        }
+        return jsonRes(Response.Status.OK, JSONObject().put("items", arr))
+    }
+
+    private fun handleDeleteMediaLibrary(rawName: String): Response {
+        val safe = File(decodeSegment(rawName)).name
+        var deleted = false
+        val dirs = listOf(getUnifiedMediaDir(), uploadDir, cacheDir).distinctBy { it.absolutePath }
+        for (d in dirs) {
+            val f = File(d, safe)
+            if (f.exists() && f.delete()) deleted = true
+        }
+        return jsonRes(Response.Status.OK, JSONObject().put("deleted", deleted))
+    }
+
+    private fun serveMediaLibraryFile(session: IHTTPSession, name: String): Response {
+        val f = findLibraryFile(name)
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
+        return serveRangeVideo(session, f)
+    }
+
     private fun handleRender(session: IHTTPSession): Response {
         val body = readJsonBody(session)
+        val mediaName = body.optString("localMediaFile", "").trim()
         val localName = body.optString("localVideoFile", "").trim()
         val cacheName = body.optString("localCacheFile", "").trim()
         val videoId = body.optString("videoId", "").replace(Regex("[^a-zA-Z0-9_-]"), "")
 
         val inputFile: File? = when {
-            localName.isNotBlank() -> File(uploadDir, File(localName).name).takeIf { it.exists() }
-            cacheName.isNotBlank() && File(cacheDir, File(cacheName).name).exists() -> File(cacheDir, File(cacheName).name)
-            videoId.isNotBlank() -> cacheDir.listFiles()
-                ?.filter { it.isFile && it.name.startsWith(videoId) && !it.name.endsWith(".part") && it.length() > 10_000 }
-                ?.maxByOrNull { it.lastModified() }
+            mediaName.isNotBlank() && findLibraryFile(mediaName) != null -> findLibraryFile(mediaName)
+            localName.isNotBlank() && findLibraryFile(localName) != null -> findLibraryFile(localName)
+            cacheName.isNotBlank() && findLibraryFile(cacheName) != null -> findLibraryFile(cacheName)
+            videoId.isNotBlank() -> listOf(getUnifiedMediaDir(), cacheDir)
+                .flatMap { it.listFiles()?.toList().orEmpty() }
+                .filter { it.isFile && it.name.startsWith(videoId) && !it.name.endsWith(".part") && it.length() > 10_000 }
+                .maxByOrNull { it.lastModified() }
             else -> null
-        } ?: cacheDir.listFiles()
-            ?.filter { it.isFile && !it.name.endsWith(".part") && it.length() > 10_000 }
-            ?.maxByOrNull { it.lastModified() }
+        } ?: listOf(getUnifiedMediaDir(), uploadDir, cacheDir)
+            .flatMap { it.listFiles()?.toList().orEmpty() }
+            .filter { it.isFile && !it.name.endsWith(".part") && it.length() > 10_000 }
+            .maxByOrNull { it.lastModified() }
 
         if (inputFile == null || !inputFile.exists()) {
             return jsonRes(Response.Status.BAD_REQUEST, JSONObject().put("error", "File video sumber tidak ditemukan."))
