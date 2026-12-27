@@ -2347,11 +2347,22 @@ h3,
   .hm-app {
     height: auto;
     min-height: 100dvh;
-    grid-template-columns: 1fr;
+    width: 100%;
+    max-width: 100vw;
+    overflow-x: hidden;
+    grid-template-columns: minmax(0, 1fr);
     padding-bottom: 66px;
   }
 
+  .hm-main {
+    width: 100%;
+    max-width: 100vw;
+    min-width: 0;
+    overflow-x: hidden;
+  }
+
   .hm-sidebar {
+    width: 100%;
     padding: 12px 14px;
     border-right: none;
     border-bottom: 1px solid var(--line);
@@ -2373,17 +2384,24 @@ h3,
   }
 
   .hm-topbar {
+    width: 100%;
     height: auto;
     padding: 10px 14px;
   }
 
   .hm-search-box {
     max-width: 100%;
+    width: 100%;
   }
 
   .hm-scroll {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    margin: 0;
     padding: 16px 14px 28px;
     gap: 18px;
+    overflow-x: hidden;
   }
 
   .hm-greeting h1 {
@@ -2391,8 +2409,11 @@ h3,
   }
 
   .hm-hero-bar {
+    width: 100%;
     padding: 14px;
     gap: 12px;
+    flex-direction: column;
+    align-items: stretch;
   }
 
   .hm-hero-bar h2 {
@@ -2402,16 +2423,25 @@ h3,
   .hm-hero-bar-controls {
     min-width: 0;
     width: 100%;
+    max-width: 100%;
     flex-direction: column;
     align-items: stretch;
   }
 
+  .hm-url-field {
+    min-width: 0;
+    width: 100%;
+  }
+
   .hm-tools-grid {
+    width: 100%;
+    max-width: 100%;
     display: flex;
     overflow-x: auto;
     gap: 10px;
     padding-bottom: 4px;
     scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
   }
 
   .hm-tool-card {

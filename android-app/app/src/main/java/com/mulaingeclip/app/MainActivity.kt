@@ -100,6 +100,16 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Server error: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
+
+            // Silently update yt-dlp to latest stable in background so YouTube downloads always work
+            try {
+                YoutubeDL.getInstance().updateYoutubeDL(
+                    applicationContext,
+                    YoutubeDL.UpdateChannel._STABLE
+                )
+            } catch (_: Exception) {
+                // Ignore if offline
+            }
         }
     }
 

@@ -152,7 +152,12 @@ class LocalClipServer(
 
             try {
                 emit(JSONObject().put("type", "progress").put("progress", 8).put("stage", "Mengambil info video..."))
-                val info = YoutubeDL.getInstance().getInfo(url)
+                val infoReq = YoutubeDLRequest(url).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-warnings")
+                    addOption("--extractor-args", "youtube:player_client=android,web")
+                }
+                val info = YoutubeDL.getInstance().getInfo(infoReq)
                 val vidId = (info.id ?: UUID.randomUUID().toString().take(8)).replace(Regex("[^a-zA-Z0-9_-]"), "")
                 val title = info.title ?: "Video YouTube"
                 val thumb = info.thumbnail ?: ""
@@ -161,8 +166,14 @@ class LocalClipServer(
                 if (!outFile.exists() || outFile.length() < 50_000) {
                     emit(JSONObject().put("type", "progress").put("progress", 18).put("stage", "Mengunduh video ke HP..."))
                     val req = YoutubeDLRequest(url).apply {
-                        addOption("-f", "best[height<=720][ext=mp4]/best[height<=720]/best")
+                        addOption(
+                            "-f",
+                            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+                        )
+                        addOption("--merge-output-format", "mp4")
                         addOption("--no-playlist")
+                        addOption("--no-warnings")
+                        addOption("--extractor-args", "youtube:player_client=android,web")
                         addOption("-o", outFile.absolutePath)
                     }
                     YoutubeDL.getInstance().execute(req) { pct, _, _ ->
