@@ -222,7 +222,7 @@ class LocalClipServer(
                         val req = YoutubeDLRequest(url).apply {
                             addOption(
                                 "-f",
-                                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+                                "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best"
                             )
                             addOption("--merge-output-format", "mp4")
                             addOption("--no-playlist")
