@@ -182,7 +182,7 @@ class LocalClipServer(
                             addOption("--extractor-args", "youtube:player_client=android_vr,default")
                             addOption("-o", outFile.absolutePath)
                         }
-                        YoutubeDL.getInstance().execute(req, dlProgress)
+                        YoutubeDL.getInstance().execute(req, null, dlProgress)
                     } catch (_: Exception) {
                         // Fallback: let yt-dlp pick any available format without strict selector
                         if (outFile.exists()) outFile.delete()
@@ -193,7 +193,7 @@ class LocalClipServer(
                             addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
                             addOption("-o", outFile.absolutePath)
                         }
-                        YoutubeDL.getInstance().execute(fallbackReq, dlProgress)
+                        YoutubeDL.getInstance().execute(fallbackReq, null, dlProgress)
                     }
                 }
 
