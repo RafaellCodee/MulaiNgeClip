@@ -155,7 +155,8 @@ class LocalClipServer(
                 val infoReq = YoutubeDLRequest(url).apply {
                     addOption("--no-playlist")
                     addOption("--no-warnings")
-                    addOption("--extractor-args", "youtube:player_client=android,web")
+                    addOption("--ignore-no-formats-error")
+                    addOption("--extractor-args", "youtube:player_client=android_vr,default")
                 }
                 val info = YoutubeDL.getInstance().getInfo(infoReq)
                 val vidId = (info.id ?: UUID.randomUUID().toString().take(8)).replace(Regex("[^a-zA-Z0-9_-]"), "")
@@ -165,20 +166,34 @@ class LocalClipServer(
 
                 if (!outFile.exists() || outFile.length() < 50_000) {
                     emit(JSONObject().put("type", "progress").put("progress", 18).put("stage", "Mengunduh video ke HP..."))
-                    val req = YoutubeDLRequest(url).apply {
-                        addOption(
-                            "-f",
-                            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best"
-                        )
-                        addOption("--merge-output-format", "mp4")
-                        addOption("--no-playlist")
-                        addOption("--no-warnings")
-                        addOption("--extractor-args", "youtube:player_client=android,web")
-                        addOption("-o", outFile.absolutePath)
-                    }
-                    YoutubeDL.getInstance().execute(req) { pct, _, _ ->
+                    val dlProgress: (Float, Long, String) -> Unit = { pct, _, _ ->
                         val mapped = (18 + (pct.coerceIn(0f, 100f) * 0.8f)).toInt().coerceIn(18, 98)
                         emit(JSONObject().put("type", "progress").put("progress", mapped).put("stage", "Mengunduh ${pct.toInt()}%..."))
+                    }
+                    try {
+                        val req = YoutubeDLRequest(url).apply {
+                            addOption(
+                                "-f",
+                                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+                            )
+                            addOption("--merge-output-format", "mp4")
+                            addOption("--no-playlist")
+                            addOption("--no-warnings")
+                            addOption("--extractor-args", "youtube:player_client=android_vr,default")
+                            addOption("-o", outFile.absolutePath)
+                        }
+                        YoutubeDL.getInstance().execute(req, dlProgress)
+                    } catch (_: Exception) {
+                        // Fallback: let yt-dlp pick any available format without strict selector
+                        if (outFile.exists()) outFile.delete()
+                        val fallbackReq = YoutubeDLRequest(url).apply {
+                            addOption("--merge-output-format", "mp4")
+                            addOption("--no-playlist")
+                            addOption("--no-warnings")
+                            addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
+                            addOption("-o", outFile.absolutePath)
+                        }
+                        YoutubeDL.getInstance().execute(fallbackReq, dlProgress)
                     }
                 }
 
