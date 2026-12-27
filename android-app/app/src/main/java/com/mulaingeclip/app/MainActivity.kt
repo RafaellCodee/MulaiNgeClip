@@ -3,7 +3,10 @@ package com.mulaingeclip.app
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -40,6 +43,23 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Request All Files Access once on Android 11+ so app can save directly to /MulaiNgeClip/
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+                Toast.makeText(
+                    this,
+                    "Aktifkan izin agar folder /MulaiNgeClip/ bisa dibuat di Penyimpanan Internal",
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (_: Exception) {
+                // Ignore if settings intent unavailable
+            }
+        }
 
         webView = WebView(this)
         webView.setBackgroundColor(0xFF000000.toInt())

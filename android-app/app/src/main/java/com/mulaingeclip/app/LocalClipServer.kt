@@ -2,6 +2,7 @@ package com.mulaingeclip.app
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -351,6 +352,24 @@ class LocalClipServer(
 
     private fun saveVideoToPublicFolder(src: File, subFolder: String, displayName: String = src.name): String? {
         if (!src.exists()) return null
+
+        // 1. Try direct root folder /storage/emulated/0/MulaiNgeClip/<subFolder>/
+        val canWriteRoot = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+        if (canWriteRoot) {
+            try {
+                val rootDir = File(Environment.getExternalStorageDirectory(), "MulaiNgeClip/$subFolder")
+                if (rootDir.exists() || rootDir.mkdirs()) {
+                    val dest = File(rootDir, displayName)
+                    src.copyTo(dest, overwrite = true)
+                    MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
+                    return "MulaiNgeClip/$subFolder/$displayName"
+                }
+            } catch (_: Exception) {
+                // Fall through to MediaStore fallback
+            }
+        }
+
+        // 2. Graceful fallback to Movies/MulaiNgeClip/<subFolder>/ if All Files Access not granted
         return try {
             val relPath = "${Environment.DIRECTORY_MOVIES}/MulaiNgeClip/$subFolder"
             val ext = displayName.substringAfterLast('.', "mp4").lowercase()
