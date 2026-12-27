@@ -9,15 +9,19 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
@@ -26,6 +30,7 @@ import androidx.media3.transformer.Transformer
 import com.google.common.collect.ImmutableList
 import org.json.JSONObject
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -34,8 +39,9 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Hardware-accelerated GPU Render Engine powered by AndroidX Media3 Transformer.
- * Uses native Android MediaCodec + OpenGL ES 2.0 for CapCut-speed exports (3-8s per clip).
+ * Full-Featured Hardware GPU Render Engine powered by AndroidX Media3 Transformer + ML Kit Face Detection.
+ * Supports: Face Track, Auto 1/2/3+ Split, Group Stage 3+, Split Screen, Blur BG, Gaming + Facecam,
+ * Karaoke Subtitles, Hook Title, Watermark, Progress Bar, and BGM Mixing — all at GPU speed.
  */
 @OptIn(UnstableApi::class)
 class RenderEngine(private val context: Context) {
@@ -93,12 +99,13 @@ class RenderEngine(private val context: Context) {
         outputFile: File,
         workDir: File,
         bgmFile: File?,
+        cacheDir: File,
         params: JSONObject,
         onProgress: (Int, String) -> Unit
     ) {
         workDir.mkdirs()
         if (outputFile.exists()) outputFile.delete()
-        onProgress(10, "Menyiapkan GPU Render...")
+        onProgress(8, "Menyiapkan GPU Render...")
 
         val probe = probeVideoInfo(inputFile)
         val totalMs = max(1000L, probe.durationSec * 1000L)
@@ -107,18 +114,58 @@ class RenderEngine(private val context: Context) {
         val durationSec = max(2.0, if (rawEnd > startSec) rawEnd - startSec else 30.0)
         val startMs = (startSec * 1000.0).toLong().coerceIn(0L, max(0L, totalMs - 1000L))
         val endMs = min(totalMs, ((startSec + durationSec) * 1000.0).toLong()).coerceAtLeast(startMs + 1000L)
+        val clipDurationUs = (endMs - startMs) * 1000L
 
         val aspectRatio = params.optString("aspectRatio", "9:16")
         val quality = params.optString("quality", "fast")
         val cropMode = params.optString("cropMode", "center")
         val manualOffsetPct = params.optDouble("manualOffsetPct", 50.0).coerceIn(0.0, 100.0).toFloat()
         val hookDuration = params.optDouble("hookDuration", 3.5)
+        val enableProgressBar = params.optBoolean("enableProgressBar", false)
+        val progressBarColor = params.optString("progressBarColor", "#ff5b32")
+        val bgmVolume = params.optDouble("bgmVolume", 0.14).coerceIn(0.02, 0.8).toFloat()
 
         val isHd = quality == "balanced"
         val (outW, outH) = when (aspectRatio) {
             "1:1" -> if (isHd) 1080 to 1080 else 720 to 720
             "16:9" -> if (isHd) 1920 to 1080 else 1280 to 720
             else -> if (isHd) 1080 to 1920 else 720 to 1280
+        }
+
+        // 1. Face Tracking analysis for face-track / auto-split / group-stage
+        val keyframes = if (cropMode == "face-track" || cropMode == "auto-split" || cropMode == "group-stage") {
+            FaceTrackerEngine.analyzeClip(inputFile, startMs, endMs, cropMode, onProgress)
+        } else {
+            emptyList()
+        }
+
+        // 2. Subtitles (custom edited cues OR auto-fetched from YouTube)
+        var subtitleResult: SubtitleEngine.SubtitleResult? = null
+        val enableSubs = params.optBoolean("enableSubs", false)
+        if (enableSubs) {
+            subtitleResult = SubtitleEngine.parseCustomFromParams(params)
+            if (subtitleResult == null) {
+                val ytUrl = params.optString("url", "").trim()
+                val ytId = params.optString("videoId", "").trim()
+                if (ytUrl.isNotBlank()) {
+                    onProgress(24, "Mengambil subtitle YouTube...")
+                    try {
+                        val subStyle = params.optJSONObject("subStyle")
+                        subtitleResult = SubtitleEngine.fetchSubtitles(
+                            url = ytUrl,
+                            videoId = ytId,
+                            lang = params.optString("subLang", "auto"),
+                            cacheDir = cacheDir,
+                            startSec = startSec,
+                            endSec = startSec + durationSec,
+                            wordsPerLine = subStyle?.optInt("wordsPerLine", 2) ?: 2,
+                            timeOffsetMs = subStyle?.optInt("timeOffsetMs", 0) ?: 0
+                        )
+                    } catch (_: Exception) {
+                        // Continue render gracefully if video has no YouTube captions
+                    }
+                }
+            }
         }
 
         val splitObj = params.optJSONObject("splitConfig")
@@ -147,22 +194,41 @@ class RenderEngine(private val context: Context) {
                 camSizePct = camSizePct,
                 camCustomX = camCustomX,
                 camCustomY = camCustomY,
-                aspectRatio = aspectRatio
+                aspectRatio = aspectRatio,
+                keyframes = keyframes,
+                clipDurationUs = clipDurationUs,
+                enableProgressBar = enableProgressBar,
+                progressBarColorHex = progressBarColor
             )
         )
 
         val overlays = mutableListOf<TextureOverlay>()
         val bitmapsToRecycle = mutableListOf<Bitmap>()
 
+        // Watermark overlay
         decodeBase64Bitmap(params.optString("overlayPngBase64", ""))?.let { bmp ->
             bitmapsToRecycle.add(bmp)
             overlays.add(BitmapOverlay.createStaticBitmapOverlay(bmp))
         }
+        // Hook Title overlay (first N seconds)
         decodeBase64Bitmap(params.optString("hookPngBase64", ""))?.let { bmp ->
             bitmapsToRecycle.add(bmp)
             val maxUs = if (hookDuration > 0.0) (hookDuration * 1_000_000.0).toLong() else 0L
             overlays.add(TimedBitmapOverlay(bmp, maxUs))
         }
+        // Karaoke Subtitle overlay
+        if (subtitleResult != null && subtitleResult.cues.isNotEmpty()) {
+            overlays.add(
+                SubtitleBitmapOverlay(
+                    outW = outW,
+                    outH = outH,
+                    cues = subtitleResult.cues,
+                    words = subtitleResult.words,
+                    subStyle = params.optJSONObject("subStyle")
+                )
+            )
+        }
+
         if (overlays.isNotEmpty()) {
             videoEffects.add(OverlayEffect(ImmutableList.copyOf(overlays)))
         }
@@ -217,8 +283,22 @@ class RenderEngine(private val context: Context) {
                     .build()
 
                 activeTransformers[jobId] = transformer
-                onProgress(15, "Merender dengan GPU HP...")
-                transformer.start(editedItem, outputFile.absolutePath)
+                onProgress(26, "Merender dengan GPU HP...")
+
+                if (bgmFile != null && bgmFile.exists()) {
+                    val videoSeq = EditedMediaItemSequence.Builder(listOf(editedItem)).build()
+                    val bgmItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(bgmFile)))
+                        .setRemoveVideo(true)
+                        .setEffects(Effects(listOf(SimpleVolumeAudioProcessor(bgmVolume)), emptyList()))
+                        .build()
+                    val bgmSeq = EditedMediaItemSequence.Builder(listOf(bgmItem))
+                        .setIsLooping(true)
+                        .build()
+                    val comp = Composition.Builder(listOf(videoSeq, bgmSeq)).build()
+                    transformer.start(comp, outputFile.absolutePath)
+                } else {
+                    transformer.start(editedItem, outputFile.absolutePath)
+                }
 
                 val holder = ProgressHolder()
                 val poll = object : Runnable {
@@ -227,7 +307,7 @@ class RenderEngine(private val context: Context) {
                         val state = transformer.getProgress(holder)
                         if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
                             val p = holder.progress.coerceIn(0, 100)
-                            val mapped = min(98, max(15, 15 + (p * 0.83).toInt()))
+                            val mapped = min(98, max(26, 26 + (p * 0.72).toInt()))
                             onProgress(mapped, "Merender GPU ($p%)...")
                         }
                         mainHandler.postDelayed(this, 200)
@@ -280,6 +360,28 @@ class RenderEngine(private val context: Context) {
         private val transparentBmp = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
             return if (maxUs <= 0L || presentationTimeUs <= maxUs) bmp else transparentBmp
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private class SimpleVolumeAudioProcessor(private val gain: Float) : BaseAudioProcessor() {
+        override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+            if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
+                throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+            }
+            return inputAudioFormat
+        }
+
+        override fun queueInput(inputBuffer: ByteBuffer) {
+            val rem = inputBuffer.remaining()
+            if (rem <= 0) return
+            val out = replaceOutputBuffer(rem)
+            while (inputBuffer.hasRemaining()) {
+                val s = inputBuffer.short
+                val scaled = (s * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                out.putShort(scaled)
+            }
+            out.flip()
         }
     }
 }

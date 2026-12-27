@@ -87,6 +87,7 @@ class LocalClipServer(
                 method == Method.GET && uri == "/api/media/library" -> handleListMediaLibrary()
                 method == Method.DELETE && uri.startsWith("/api/media/library/") -> handleDeleteMediaLibrary(uri.removePrefix("/api/media/library/"))
                 method == Method.POST && uri == "/api/media/import-youtube" -> handleImportYoutube(session)
+                method == Method.POST && uri == "/api/subtitles/preview" -> handleSubtitlePreview(session)
                 method == Method.POST && uri == "/api/upload-video" -> handleUploadFile(session, getUnifiedMediaDir(), true)
                 method == Method.GET && uri == "/api/bgm" -> handleListDir(bgmDir)
                 method == Method.POST && uri == "/api/bgm/upload" -> handleUploadFile(session, bgmDir, false)
@@ -258,6 +259,8 @@ class LocalClipServer(
                         saveVideoToPublicFolder(resolvedFile, "Media", cleanDisplay)
                     }
                 }
+                val finalName = if (unifiedFile.exists()) unifiedFile.name else resolvedFile.name
+                saveMediaMeta(finalName, url, vidId, title, thumb)
                 val finalFile = if (unifiedFile.exists() && unifiedFile.length() > 10_000) unifiedFile else resolvedFile
                 val (_, _, durSec) = renderEngine.probeVideo(finalFile)
                 val finalDur = if (durSec > 0) durSec else info.duration
@@ -344,21 +347,82 @@ class LocalClipServer(
                 ?.forEach { f -> if (!seen.containsKey(f.name)) seen[f.name] = f }
         }
         val arr = JSONArray()
+        val metaMap = loadMediaMetaMap()
         seen.values.sortedByDescending { it.lastModified() }.forEach { f ->
             val (_, _, dur) = renderEngine.probeVideo(f)
+            val meta = metaMap.optJSONObject(f.name)
+            val ytUrl = meta?.optString("url", "").orEmpty()
+            val ytId = meta?.optString("videoId", "").orEmpty()
+            val ytTitle = meta?.optString("title", "").orEmpty().ifBlank { f.name.substringBeforeLast('.') }
+            val ytThumb = meta?.optString("thumbnail", "").orEmpty()
             arr.put(JSONObject().apply {
                 put("id", "lib_${f.name}")
-                put("type", "local")
+                put("type", if (ytUrl.isNotBlank()) "youtube" else "local")
+                if (ytUrl.isNotBlank()) put("url", ytUrl)
+                if (ytId.isNotBlank()) put("videoId", ytId)
+                if (ytThumb.isNotBlank()) put("thumbnail", ytThumb)
                 put("name", f.name)
                 put("localMediaFile", f.name)
                 put("localVideoFile", f.name)
-                put("title", f.name.substringBeforeLast('.'))
+                put("title", ytTitle)
                 put("duration", dur)
                 put("sizeBytes", f.length())
                 put("previewUrl", "/media/library/${URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")}")
             })
         }
         return jsonRes(Response.Status.OK, JSONObject().put("items", arr))
+    }
+
+    private fun loadMediaMetaMap(): JSONObject {
+        val f = File(cacheDir, "media_meta.json")
+        if (!f.exists()) return JSONObject()
+        return try { JSONObject(f.readText(Charsets.UTF_8)) } catch (_: Exception) { JSONObject() }
+    }
+
+    private fun saveMediaMeta(fileName: String, url: String, videoId: String, title: String, thumbnail: String) {
+        try {
+            val map = loadMediaMetaMap()
+            map.put(
+                fileName,
+                JSONObject()
+                    .put("url", url)
+                    .put("videoId", videoId)
+                    .put("title", title)
+                    .put("thumbnail", thumbnail)
+            )
+            File(cacheDir, "media_meta.json").writeText(map.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    private fun handleSubtitlePreview(session: IHTTPSession): Response {
+        val body = readJsonBody(session)
+        val url = body.optString("url", "").trim()
+        val videoId = body.optString("videoId", "").trim()
+        val subLang = body.optString("subLang", "auto")
+        val startSec = body.optDouble("startSec", 0.0)
+        val endSec = body.optDouble("endSec", startSec + 30.0)
+        val wordsPerLine = body.optInt("wordsPerLine", 2)
+        val timeOffsetMs = body.optInt("timeOffsetMs", 0)
+
+        if (url.isBlank()) {
+            return jsonRes(Response.Status.BAD_REQUEST, JSONObject().put("error", "Subtitle otomatis memerlukan sumber video YouTube."))
+        }
+
+        return try {
+            val result = SubtitleEngine.fetchSubtitles(
+                url = url,
+                videoId = videoId,
+                lang = subLang,
+                cacheDir = cacheDir,
+                startSec = startSec,
+                endSec = endSec,
+                wordsPerLine = wordsPerLine,
+                timeOffsetMs = timeOffsetMs
+            )
+            jsonRes(Response.Status.OK, SubtitleEngine.toJson(result))
+        } catch (e: Exception) {
+            jsonRes(Response.Status.BAD_REQUEST, JSONObject().put("error", e.message ?: "Gagal mengambil subtitle."))
+        }
     }
 
     private fun handleDeleteMediaLibrary(rawName: String): Response {
@@ -416,7 +480,7 @@ class LocalClipServer(
                 val bgmName = body.optString("bgmFile", "")
                 val bgmFile = if (bgmName.isNotBlank()) File(bgmDir, File(bgmName).name) else null
 
-                renderEngine.renderClip(jobId, inputFile, outFile, workDir, bgmFile, body) { pct, stage ->
+                renderEngine.renderClip(jobId, inputFile, outFile, workDir, bgmFile, cacheDir, body) { pct, stage ->
                     job.progress = pct
                     job.stage = stage
                 }
