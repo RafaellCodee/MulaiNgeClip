@@ -11,6 +11,23 @@ function formatClock(sec) {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
+function parseClock(text) {
+  const cleaned = String(text || '').trim().replace(/\./g, ':').replace(/,/g, ':');
+  if (!cleaned) return null;
+  if (/^\d+$/.test(cleaned)) {
+    return Number(cleaned);
+  }
+  const parts = cleaned.split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
+}
+
 export default function TrimTimeline({
   activeMedia,
   startSec,
@@ -22,11 +39,60 @@ export default function TrimTimeline({
   const trackRef = useRef(null);
   const dragRef = useRef(null);
   const [frames, setFrames] = useState([]);
+  const [startDraft, setStartDraft] = useState('');
+  const [endDraft, setEndDraft] = useState('');
+  const [editingField, setEditingField] = useState(null);
 
   const duration = Math.max(1, Number(activeMedia?.duration) || 30);
   const safeStart = Math.max(0, Math.min(startSec, duration - 1));
   const safeEnd = Math.max(safeStart + 1, Math.min(endSec, duration));
   const clipDur = Math.max(1, Math.round(safeEnd - safeStart));
+
+  useEffect(() => {
+    if (editingField !== 'start') setStartDraft(formatClock(safeStart));
+  }, [safeStart, editingField]);
+
+  useEffect(() => {
+    if (editingField !== 'end') setEndDraft(formatClock(safeEnd));
+  }, [safeEnd, editingField]);
+
+  const commitStart = () => {
+    setEditingField(null);
+    const parsed = parseClock(startDraft);
+    if (parsed === null) {
+      setStartDraft(formatClock(safeStart));
+      return;
+    }
+    const nextStart = Math.max(0, Math.min(duration - 1, Math.round(parsed)));
+    let nextEnd = safeEnd;
+    if (nextStart >= nextEnd) {
+      nextEnd = Math.min(duration, Math.max(nextStart + 1, nextStart + clipDur));
+    }
+    onChangeRange(nextStart, nextEnd);
+    onSeek?.(nextStart);
+    setStartDraft(formatClock(nextStart));
+    setEndDraft(formatClock(nextEnd));
+  };
+
+  const commitEnd = () => {
+    setEditingField(null);
+    const parsed = parseClock(endDraft);
+    if (parsed === null) {
+      setEndDraft(formatClock(safeEnd));
+      return;
+    }
+    const nextEnd = Math.max(1, Math.min(duration, Math.round(parsed)));
+    let nextStart = safeStart;
+    if (nextEnd <= nextStart) {
+      nextStart = Math.max(0, nextEnd - Math.min(clipDur, nextEnd));
+    }
+    onChangeRange(nextStart, nextEnd);
+    if (currentTime < nextStart || currentTime > nextEnd) {
+      onSeek?.(nextStart);
+    }
+    setStartDraft(formatClock(nextStart));
+    setEndDraft(formatClock(nextEnd));
+  };
 
   // Extract 8 real filmstrip frames from any downloaded/local video previewUrl
   useEffect(() => {
@@ -151,10 +217,52 @@ export default function TrimTimeline({
         <div className="cc-tl-tools">
           <span className="cc-tl-label">Timeline</span>
           {activeMedia && (
-            <div className="cc-tl-range-badge">
-              <span>{formatClock(safeStart)}</span>
+            <div className="cc-tl-range-badge" title="Ketik menit:detik (mis. 12:50) lalu Enter">
+              <input
+                type="text"
+                inputMode="text"
+                aria-label="Waktu mulai"
+                className="cc-tl-time-input"
+                value={startDraft}
+                onFocus={(e) => {
+                  setEditingField('start');
+                  e.target.select();
+                }}
+                onChange={(e) => setStartDraft(e.target.value)}
+                onBlur={commitStart}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    setEditingField(null);
+                    setStartDraft(formatClock(safeStart));
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
               <span className="cc-tl-sep">–</span>
-              <span>{formatClock(safeEnd)}</span>
+              <input
+                type="text"
+                inputMode="text"
+                aria-label="Waktu selesai"
+                className="cc-tl-time-input"
+                value={endDraft}
+                onFocus={(e) => {
+                  setEditingField('end');
+                  e.target.select();
+                }}
+                onChange={(e) => setEndDraft(e.target.value)}
+                onBlur={commitEnd}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    setEditingField(null);
+                    setEndDraft(formatClock(safeEnd));
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
               <strong className="cc-tl-dur">{clipDur} dtk</strong>
             </div>
           )}
