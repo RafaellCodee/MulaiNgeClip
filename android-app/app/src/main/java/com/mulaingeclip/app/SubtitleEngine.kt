@@ -51,7 +51,6 @@ object SubtitleEngine {
                     addOption("--sub-langs", safeLang)
                     addOption("--no-playlist")
                     addOption("--no-warnings")
-                    addOption("--extractor-args", "youtube:player_client=android_vr,default")
                     addOption("-o", outTpl)
                 }
                 YoutubeDL.getInstance().execute(req, null, null)
@@ -64,7 +63,7 @@ object SubtitleEngine {
                     addOption("--sub-langs", safeLang)
                     addOption("--no-playlist")
                     addOption("--no-warnings")
-                    addOption("--extractor-args", "youtube:player_client=android_vr,ios,tv")
+                    addOption("--extractor-args", "youtube:player_client=web,tv")
                     addOption("-o", outTpl)
                 }
                 YoutubeDL.getInstance().execute(fallback, null, null)
@@ -297,6 +296,7 @@ class SubtitleBitmapOverlay(
     private val emptyBitmap: Bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
     private var cachedKey: String = ""
     private var cachedBitmap: Bitmap? = null
+    private var previousBitmap: Bitmap? = null
 
     private fun parseColor(hex: String?, fallback: Int): Int {
         return try {
@@ -344,10 +344,12 @@ class SubtitleBitmapOverlay(
             return cachedBitmap!!
         }
 
-        val bmp = cachedBitmap ?: Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also {
-            cachedBitmap = it
-        }
-        bmp.eraseColor(Color.TRANSPARENT)
+        // Media3 BitmapOverlay caches GL texture by Bitmap instance identity,
+        // so we MUST return a fresh Bitmap instance whenever text/highlight changes!
+        previousBitmap?.let { if (!it.isRecycled) it.recycle() }
+        previousBitmap = cachedBitmap
+        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        cachedBitmap = bmp
         val canvas = Canvas(bmp)
 
         val textPx = (fontSizeScale * (outW / 1080f) * 1.15f).coerceIn(28f, 110f)
@@ -407,6 +409,8 @@ class SubtitleBitmapOverlay(
         super.release()
         cachedBitmap?.let { if (!it.isRecycled) it.recycle() }
         cachedBitmap = null
+        previousBitmap?.let { if (!it.isRecycled) it.recycle() }
+        previousBitmap = null
         if (!emptyBitmap.isRecycled) emptyBitmap.recycle()
     }
 }

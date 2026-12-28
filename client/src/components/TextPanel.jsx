@@ -129,8 +129,10 @@ export default function TextPanel({
   onChangeBrandConfig,
   canLoadSubs,
   loadingSubCues,
+  subError,
   customSubtitleCues,
   onLoadSubCues,
+  onAddManualCue,
   onEditCueText,
   onClearCustomCues,
 }) {
@@ -401,21 +403,32 @@ export default function TextPanel({
             </div>
           </div>
 
-          {/* Editable Subtitle Cues (YouTube) */}
+          {/* Editable Subtitle Cues (YouTube & Manual) */}
           <div className="cc-clip-group">
             <div className="cc-group-title">Edit Teks Subtitle</div>
-            <button
-              type="button"
-              className="cc-out-btn"
-              disabled={!canLoadSubs || loadingSubCues}
-              onClick={onLoadSubCues}
-            >
-              {loadingSubCues
-                ? 'Memuat subtitle...'
-                : canLoadSubs
-                ? 'Muat & Edit Transkrip'
-                : 'Khusus Video YouTube'}
-            </button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="cc-out-btn"
+                style={{ flex: 1 }}
+                disabled={!canLoadSubs || loadingSubCues}
+                onClick={onLoadSubCues}
+              >
+                {loadingSubCues
+                  ? 'Memuat subtitle...'
+                  : canLoadSubs
+                  ? 'Muat Transkrip YT'
+                  : 'Khusus Video YT'}
+              </button>
+              <button
+                type="button"
+                className="cc-out-btn"
+                onClick={onAddManualCue}
+              >
+                + Manual
+              </button>
+            </div>
+            {subError && <div className="cc-error-box" style={{ marginTop: 6 }}>{subError}</div>}
 
             {customSubtitleCues && customSubtitleCues.length > 0 && (
               <div className="cc-cue-list">

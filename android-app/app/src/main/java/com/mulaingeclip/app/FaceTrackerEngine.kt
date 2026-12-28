@@ -36,7 +36,7 @@ object FaceTrackerEngine {
         onProgress: (Int, String) -> Unit
     ): List<LayoutKeyframe> {
         val durationMs = max(1000L, endMs - startMs)
-        val stepMs = max(1000L, durationMs / 28L) // Max ~28 samples -> under 1 second total!
+        val stepMs = max(1200L, durationMs / 18L) // ~18 exact frames -> fast & accurate
         val sampleTimesMs = mutableListOf<Long>()
         var t = 0L
         while (t < durationMs) {
@@ -47,7 +47,7 @@ object FaceTrackerEngine {
 
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setMinFaceSize(0.06f)
+            .setMinFaceSize(0.04f)
             .build()
         val detector = FaceDetection.getClient(options)
         val mmr = MediaMetadataRetriever()
@@ -64,7 +64,8 @@ object FaceTrackerEngine {
 
                 val absUs = (startMs + relMs) * 1000L
                 val rawBmp = try {
-                    mmr.getFrameAtTime(absUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    mmr.getFrameAtTime(absUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                        ?: mmr.getFrameAtTime(absUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 } catch (_: Exception) {
                     null
                 }
@@ -82,6 +83,7 @@ object FaceTrackerEngine {
                 } else {
                     rawBmp
                 }
+                val w = max(1f, bmp.width.toFloat())
 
                 val faces = try {
                     val img = InputImage.fromBitmap(bmp, 0)
@@ -92,7 +94,6 @@ object FaceTrackerEngine {
                     if (!bmp.isRecycled) bmp.recycle()
                 }
 
-                val w = max(1f, bmp.width.toFloat())
                 // Sort faces by area descending (largest = primary speaker)
                 val sortedBySize = faces.sortedByDescending { it.boundingBox.width() * it.boundingBox.height() }
                 val sortedByX = faces.sortedBy { it.boundingBox.centerX() }

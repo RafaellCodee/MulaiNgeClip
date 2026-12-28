@@ -129,6 +129,7 @@ export default function App() {
   const [bgmList, setBgmList] = useState([]);
   const [uploadingBgm, setUploadingBgm] = useState(false);
   const [loadingSubCues, setLoadingSubCues] = useState(false);
+  const [subError, setSubError] = useState('');
   const [customSubtitleCues, setCustomSubtitleCues] = useState(null);
   const [customSubtitleWords, setCustomSubtitleWords] = useState(null);
   const [gamingConfig, setGamingConfig] = useState(
@@ -614,9 +615,9 @@ export default function App() {
   };
 
   const handleLoadSubCues = async () => {
-    if (activeMedia?.type !== 'youtube' || !activeMedia.url) return;
+    if (!activeMedia?.url) return;
     setLoadingSubCues(true);
-    setMediaError('');
+    setSubError('');
     try {
       const res = await fetch('/api/subtitles/preview', {
         method: 'POST',
@@ -633,13 +634,29 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Subtitle tidak ditemukan.');
-      setCustomSubtitleCues(data.cues || []);
+      if (!data.cues || data.cues.length === 0) {
+        throw new Error('Tidak ada teks subtitle di rentang detik ini.');
+      }
+      setCustomSubtitleCues(data.cues);
       setCustomSubtitleWords(data.words || null);
     } catch (err) {
-      setMediaError(err.message);
+      setSubError(err.message);
     } finally {
       setLoadingSubCues(false);
     }
+  };
+
+  const handleAddManualCue = () => {
+    setSubError('');
+    setCustomSubtitleCues((prev) => {
+      const list = Array.isArray(prev) ? [...prev] : [];
+      const lastEnd = list.length > 0 ? Number(list[list.length - 1].endSec) || 0 : 0;
+      const clipDur = Math.max(2, endSec - startSec);
+      const nextStart = Math.min(clipDur - 0.5, lastEnd);
+      const nextEnd = Math.min(clipDur, nextStart + 2.5);
+      list.push({ startSec: nextStart, endSec: nextEnd, text: 'Teks subtitle baru' });
+      return list;
+    });
   };
 
   const handleUploadBgm = async (file) => {
@@ -688,8 +705,8 @@ export default function App() {
 
     try {
       const payload = {
-        url: activeMedia.type === 'youtube' ? activeMedia.url : '',
-        videoId: activeMedia.type === 'youtube' ? activeMedia.videoId : undefined,
+        url: activeMedia.url || '',
+        videoId: activeMedia.videoId || undefined,
         localMediaFile: activeMedia.localMediaFile || null,
         localCacheFile: activeMedia.localCacheFile || null,
         localVideoFile: activeMedia.type === 'local' ? activeMedia.localVideoFile : null,
@@ -1055,10 +1072,12 @@ export default function App() {
                     onChangeBrandConfig={(patch) =>
                       setBrandConfig((prev) => ({ ...prev, ...patch }))
                     }
-                    canLoadSubs={Boolean(activeMedia?.type === 'youtube' && activeMedia?.url)}
+                    canLoadSubs={Boolean(activeMedia?.url)}
                     loadingSubCues={loadingSubCues}
+                    subError={subError}
                     customSubtitleCues={customSubtitleCues}
                     onLoadSubCues={handleLoadSubCues}
+                    onAddManualCue={handleAddManualCue}
                     onEditCueText={(idx, text) =>
                       setCustomSubtitleCues((prev) =>
                         prev.map((c, i) => (i === idx ? { ...c, text } : c))
@@ -1067,6 +1086,7 @@ export default function App() {
                     onClearCustomCues={() => {
                       setCustomSubtitleCues(null);
                       setCustomSubtitleWords(null);
+                      setSubError('');
                     }}
                   />
                 ) : activeNav === 'audio' ? (
